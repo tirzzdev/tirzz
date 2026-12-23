@@ -1,0 +1,156 @@
+name: GENETIK AUTO BUILD APK
+run-name: "GENETIK ${{ inputs.jobId }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: Job ID dari bot
+        required: true
+        type: string
+      userId:
+        description: User ID
+        required: false
+        type: string
+      payload:
+        description: JSON dari bot
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: genetik-build-${{ inputs.jobId }}
+
+jobs:
+  build:
+    name: Extract, Validate and Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Read Payload
+        id: payload
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -e
+          MODE=$(jq -r '.mode // "zip"' <<<"$PAYLOAD")
+          if [ "$MODE" != "zip" ]; then
+            echo "::error::Workflow ini hanya untuk build dari ZIP (mode=$MODE)."
+            exit 1
+          fi
+          TYPE=$(jq -r '.buildType // "release"' <<<"$PAYLOAD")
+          [ "$TYPE" = "debug" ] || TYPE=release
+          TAG=$(jq -r '.tag' <<<"$PAYLOAD")
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::Tag tidak valid"; exit 1; }
+          echo "type=$TYPE" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download Source ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.payload.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.zip" --output source.zip
+
+      - name: Extract ZIP
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          dest = Path("extracted").resolve()
+          dest.mkdir(exist_ok=True)
+          with zipfile.ZipFile("source.zip") as z:
+              for item in z.infolist():
+                  target = (dest / item.filename).resolve()
+                  if target != dest and dest not in target.parents:
+                      raise RuntimeError(f"Unsafe ZIP entry: {item.filename}")
+                  z.extract(item, dest)
+          PY
+
+      - name: Locate Project
+        id: locate
+        run: |
+          set -e
+          find_first() {
+            find extracted -type f \( "$@" \) -not -path '*/__MACOSX/*' -not -path '*/.*/*' -not -path '*/build/*' \
+              -printf '%d %p\n' | sort -n | head -n1 | cut -d' ' -f2-
+          }
+          PUB=$(find_first -name pubspec.yaml)
+          if [ -n "$PUB" ]; then
+            echo "kind=flutter" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$PUB")" >> "$GITHUB_OUTPUT"
+          else
+            SET=$(find_first -name settings.gradle -o -name settings.gradle.kts)
+            [ -n "$SET" ] || { echo "::error::pubspec.yaml / settings.gradle tidak ditemukan."; exit 1; }
+            echo "kind=android" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$SET")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        if: steps.locate.outputs.kind == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Setup Gradle
+        if: steps.locate.outputs.kind == 'android'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.2"
+
+      - name: Generate App Icons (opsional)
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set -e
+          G=generate_icons.py
+          [ -f "$G" ] || G=../generate_icons.py
+          if [ -f "$G" ]; then
+            python3 -m pip install Pillow
+            (cd "$(dirname "$G")" && python3 generate_icons.py)
+          else
+            echo "generate_icons.py tidak ada, dilewati."
+          fi
+
+      - name: Build Flutter APK
+        if: steps.locate.outputs.kind == 'flutter'
+        working-directory: ${{ steps.locate.outputs.dir }}
+        env:
+          TYPE: ${{ steps.payload.outputs.type }}
+        run: |
+          set -e
+          rm -f android/local.properties android/gradlew android/gradle/wrapper/gradle-wrapper.jar
+          [ -d android ] || flutter create --platforms=android .
+          flutter pub get
+          flutter build apk --$TYPE
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp build/app/outputs/flutter-apk/*.apk "$GITHUB_WORKSPACE/out/"
+
+      - name: Build Android APK
+        if: steps.locate.outputs.kind == 'android'
+        working-directory: ${{ steps.locate.outputs.dir }}
+        env:
+          TYPE: ${{ steps.payload.outputs.type }}
+        run: |
+          set -e
+          gradle --no-daemon assemble${TYPE^}
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find . -path "*/build/outputs/apk/*" -name "*.apk" -exec cp {} "$GITHUB_WORKSPACE/out/" \;
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.jobId }}
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 14
+          
