@@ -57,17 +57,23 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
+      # Runner ubuntu-24.04 sudah punya Android SDK bawaan (ANDROID_HOME sudah
+      # di-set, sdkmanager sudah ada di PATH). android-actions/setup-android
+      # sengaja tidak dipakai lagi: action itu sudah lama tidak di-update dan
+      # gagal (exit 1) begitu Google menambah kategori lisensi SDK baru,
+      # karena jumlah jawaban "y" otomatisnya kadaluarsa/tidak cukup.
       - name: Install Android SDK
+        shell: bash
         run: |
-          sdkmanager "platform-tools"
-          sdkmanager "platforms;android-35"
-          sdkmanager "platforms;android-36"
-          sdkmanager "build-tools;35.0.0"
-          sdkmanager "build-tools;36.0.0"
-          sdkmanager "ndk;27.0.12077973"
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          yes | sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "build-tools;36.0.0" \
+            "ndk;27.0.12077973"
           yes | sdkmanager --licenses >/dev/null || true
 
       - name: Setup Python
@@ -601,4 +607,167 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/icon
           curl -sSL --fail -o /tmp/icon/icon.png "${{ steps.payload.outputs.icon_url }}" || \
-            echo "Gagal download icon, pakai icon d
+            echo "Gagal download icon, pakai icon default."
+
+      - name: Create WebView Android project (dari URL)
+        if: steps.payload.outputs.mode == 'url'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p webview2/app/src/main/java/com/tirzz/web2apk
+          mkdir -p webview2/app/src/main/res/values
+          mkdir -p webview2/app/src/main/res/mipmap-xxxhdpi
+
+          if [ -f /tmp/icon/icon.png ]; then
+            cp /tmp/icon/icon.png webview2/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          fi
+
+          cat > webview2/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "Web2Apk"
+          include(":app")
+          EOF
+
+          cat > webview2/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > webview2/gradle.properties <<'EOF'
+          android.useAndroidX=true
+          android.enableJetifier=true
+          org.gradle.jvmargs=-Xmx2048m
+          EOF
+
+          cat > webview2/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.tirzz.web2apk'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.tirzz.web2apk'
+                  minSdk 23
+                  targetSdk 35
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+
+          dependencies {
+              implementation 'androidx.webkit:webkit:1.12.1'
+          }
+          EOF
+
+          cat > webview2/app/src/main/AndroidManifest.xml <<EOF
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:theme="@style/AppTheme"
+                  android:label="${{ steps.payload.outputs.app_name }}"
+                  android:icon="@mipmap/ic_launcher">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > webview2/app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="AppTheme"
+                  parent="android:style/Theme.Material.Light.NoActionBar">
+                  <item name="android:fontFamily">sans</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > webview2/app/src/main/java/com/tirzz/web2apk/MainActivity.java <<EOF
+          package com.tirzz.web2apk;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  WebView webView = new WebView(this);
+
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.loadUrl("${{ steps.payload.outputs.url }}");
+
+                  setContentView(webView);
+              }
+          }
+          EOF
+
+          cd webview2
+          gradle wrapper --gradle-version 8.10.2
+          chmod +x gradlew
+
+      - name: Build Web2Apk APK
+        if: steps.payload.outputs.mode == 'url'
+        working-directory: webview2
+        run: |
+          ./gradlew "assemble${{ steps.payload.outputs.variant_cap }}" --no-daemon --stacktrace
+
+      - name: Collect Web2Apk APK
+        if: steps.payload.outputs.mode == 'url'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p output
+
+          APK="$(find "webview2/app/build/outputs/apk/${{ steps.payload.outputs.variant }}" \
+            -type f -name "*.apk" -print -quit)"
+
+          if [ -z "$APK" ]; then
+            echo "::error::APK Web2Apk tidak ditemukan."
+            exit 1
+          fi
+
+          cp "$APK" output/app-release.apk
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.jobId }}
+          path: output/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
