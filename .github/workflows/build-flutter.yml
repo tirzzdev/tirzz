@@ -80,7 +80,7 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      # ─── BACA PAYLOAD DARI BOT ─────────────────────────────────────────────
+      #  BACA PAYLOAD DARI BOT 
       # Bot selalu kirim inputs: jobId, userId, payload (JSON string).
       # payload.mode == "zip"  -> payload.url = link download ZIP project
       # payload.mode == "url"  -> payload.url = website untuk dibungkus WebView
@@ -125,7 +125,7 @@ jobs:
             echo "icon_url=$ICON_URL"
           } >> "$GITHUB_OUTPUT"
 
-      # ─── MODE ZIP: download + extract source project ───────────────────────
+      #  MODE ZIP: download + extract source project 
       - name: Download ZIP project
         if: steps.payload.outputs.mode == 'zip'
         shell: bash
@@ -190,7 +190,7 @@ jobs:
 
           echo "type=unknown" >> "$GITHUB_OUTPUT"
 
-      # ─── FLUTTER ────────────────────────────────────────────────────────────
+      #  FLUTTER 
       - name: Setup Flutter
         if: steps.detect.outputs.type == 'flutter'
         uses: subosito/flutter-action@v2
@@ -319,7 +319,7 @@ jobs:
 
           cp "$APK" output/app-release.apk
 
-      # ─── NATIVE ANDROID ─────────────────────────────────────────────────────
+      #  NATIVE ANDROID 
       - name: Generate app icons
         if: steps.detect.outputs.type == 'android'
         shell: bash
@@ -403,7 +403,7 @@ jobs:
 
           cp "$APK" output/app-release.apk
 
-      # ─── WEBVIEW DARI FILE HTML DI DALAM ZIP ───────────────────────────────
+      #  WEBVIEW DARI FILE HTML DI DALAM ZIP 
       - name: Locate web project
         if: steps.detect.outputs.type == 'webview'
         shell: bash
@@ -593,7 +593,12 @@ jobs:
           echo "::error::ZIP tidak berisi project Android, Flutter, atau Web."
           exit 1
 
-      # ─── WEB2APK: BUNGKUS WEBSITE LANGSUNG DARI URL (payload.mode == "url") ─
+      #  WEB2APK: BUNGKUS WEBSITE LANGSUNG DARI URL (payload.mode == "url") 
       - name: Download icon Web2Apk (opsional)
         if: steps.payload.outputs.mode == 'url' && steps.payload.outputs.icon_url != ''
-      
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/icon
+          curl -sSL --fail -o /tmp/icon/icon.png "${{ steps.payload.outputs.icon_url }}" || \
+            echo "Gagal download icon, pakai icon d
