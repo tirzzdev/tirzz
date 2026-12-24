@@ -1,66 +1,32 @@
-name: Universal ZIP to APK
+name: Universal ZIP to APK (Genetik)
 
 on:
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: "Tag release GitHub tempat ZIP diupload"
+      jobId:
+        description: "ID unik job dari bot"
         required: true
         type: string
-      asset_name:
-        description: "Nama file asset ZIP (bisa lebih dari satu, pisahkan dengan koma atau baris baru)"
+      userId:
+        description: "ID user Telegram pemesan (opsional, default 0)"
+        required: false
+        type: string
+        default: "0"
+      payload:
+        description: "JSON string: {mode, url, buildType, tag, appName, iconUrl}"
         required: true
         type: string
-      build_type:
-        description: "Auto mendeteksi jenis project"
-        required: true
-        type: choice
-        options:
-          - auto
-          - android
-          - flutter
-          - webview
-        default: auto
+
+run-name: "GENETIK ${{ inputs.jobId }}"
 
 permissions:
   contents: read
 
 jobs:
-  prepare:
-    runs-on: ubuntu-24.04
-    outputs:
-      assets: ${{ steps.parse.outputs.assets }}
-    steps:
-      - name: Parse daftar asset ZIP
-        id: parse
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          RAW="${{ inputs.asset_name }}"
-
-          # Pisahkan berdasarkan koma dan/atau baris baru, buang spasi kosong
-          ASSETS_JSON="$(printf '%s' "$RAW" \
-            | tr ',' '\n' \
-            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
-            | grep -v '^$' \
-            | jq -R -s -c 'split("\n") | map(select(length > 0))')"
-
-          echo "Daftar ZIP yang akan dibuild:"
-          echo "$ASSETS_JSON"
-
-          echo "assets=$ASSETS_JSON" >> "$GITHUB_OUTPUT"
-
   build:
     name: Extract, Validate and Build APK
-    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        asset: ${{ fromJson(needs.prepare.outputs.assets) }}
-
     steps:
       - name: Bersihkan ruang disk runner
         shell: bash
@@ -114,70 +80,82 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Sanitize nama asset
-        id: sanitize
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SAFE="$(printf '%s' "${{ matrix.asset }}" | sed -E 's/\.[Zz][Ii][Pp]$//' | sed -E 's/[^A-Za-z0-9._-]+/-/g')"
-          echo "name=$SAFE" >> "$GITHUB_OUTPUT"
-
-      - name: Download ZIP dari Release
-        id: download
+      # ─── BACA PAYLOAD DARI BOT ─────────────────────────────────────────────
+      # Bot selalu kirim inputs: jobId, userId, payload (JSON string).
+      # payload.mode == "zip"  -> payload.url = link download ZIP project
+      # payload.mode == "url"  -> payload.url = website untuk dibungkus WebView
+      - name: Parse payload
+        id: payload
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          PAYLOAD_JSON: ${{ inputs.payload }}
         run: |
           set -euo pipefail
 
-          TAG="${{ inputs.release_tag }}"
-          ASSET="${{ matrix.asset }}"
+          echo "$PAYLOAD_JSON" > /tmp/payload.json
+          echo "Payload diterima:"
+          cat /tmp/payload.json
 
-          gh release download "$TAG" \
-            --repo "${{ github.repository }}" \
-            --pattern "$ASSET" \
-            --clobber
+          MODE="$(jq -r '.mode // "zip"' /tmp/payload.json)"
+          URL="$(jq -r '.url // empty' /tmp/payload.json)"
+          VARIANT="$(jq -r '.buildType // "release"' /tmp/payload.json)"
+          APP_NAME="$(jq -r '.appName // "Universal App"' /tmp/payload.json)"
+          ICON_URL="$(jq -r '.iconUrl // empty' /tmp/payload.json)"
 
-          if [ ! -f "$ASSET" ]; then
-            echo "::error::Gagal download asset '$ASSET' dari release '$TAG'"
+          if [ "$VARIANT" != "release" ] && [ "$VARIANT" != "debug" ]; then
+            VARIANT="release"
+          fi
+          VARIANT_CAP="$(tr '[:lower:]' '[:upper:]' <<< "${VARIANT:0:1}")${VARIANT:1}"
+
+          if [ "$MODE" != "zip" ] && [ "$MODE" != "url" ]; then
+            echo "::error::payload.mode tidak dikenal: '$MODE' (harus 'zip' atau 'url')."
+            exit 1
+          fi
+          if [ -z "$URL" ]; then
+            echo "::error::payload.url kosong."
             exit 1
           fi
 
-          echo "zip_path=$ASSET" >> "$GITHUB_OUTPUT"
+          {
+            echo "mode=$MODE"
+            echo "url=$URL"
+            echo "variant=$VARIANT"
+            echo "variant_cap=$VARIANT_CAP"
+            echo "app_name=$APP_NAME"
+            echo "icon_url=$ICON_URL"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Extract ZIP
-        id: extract
+      # ─── MODE ZIP: download + extract source project ───────────────────────
+      - name: Download ZIP project
+        if: steps.payload.outputs.mode == 'zip'
         shell: bash
         run: |
           set -euo pipefail
 
           mkdir -p workspace
 
-          ZIP="${{ steps.download.outputs.zip_path }}"
+          curl -sSL --fail \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/octet-stream" \
+            -o source.zip \
+            "${{ steps.payload.outputs.url }}"
 
-          if [ ! -f "$ZIP" ]; then
-            echo "::error::ZIP tidak ditemukan: $ZIP"
+          if [ ! -s source.zip ]; then
+            echo "::error::Gagal download ZIP dari payload.url."
             exit 1
           fi
 
-          unzip -q "$ZIP" -d workspace
+          unzip -q source.zip -d workspace
 
           echo "Isi ZIP:"
           find workspace -maxdepth 4 -type f | sort | head -300
 
       - name: Detect project
         id: detect
+        if: steps.payload.outputs.mode == 'zip'
         shell: bash
         run: |
           set -euo pipefail
-
-          REQUESTED="${{ inputs.build_type }}"
-
-          if [ "$REQUESTED" != "auto" ]; then
-            echo "type=$REQUESTED" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
 
           # Flutter project
           if find workspace -type f -name "pubspec.yaml" -print -quit | grep -q .; then
@@ -212,6 +190,7 @@ jobs:
 
           echo "type=unknown" >> "$GITHUB_OUTPUT"
 
+      # ─── FLUTTER ────────────────────────────────────────────────────────────
       - name: Setup Flutter
         if: steps.detect.outputs.type == 'flutter'
         uses: subosito/flutter-action@v2
@@ -247,7 +226,6 @@ jobs:
             echo "distributionUrl sebelum:"
             grep distributionUrl "$WRAPPER" || true
 
-            # Flutter versi terbaru butuh Gradle minimal 8.14.0
             sed -i -E 's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.2-all.zip#' "$WRAPPER"
 
             echo "distributionUrl sesudah:"
@@ -263,7 +241,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Flutter versi terbaru butuh Android Gradle Plugin minimal 8.11.1
           MIN_AGP="8.12.1"
 
           for FILE in android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts; do
@@ -288,7 +265,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Flutter versi terbaru butuh Kotlin Gradle Plugin minimal 2.2.20
           MIN_KOTLIN="2.2.20"
 
           for FILE in android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts; do
@@ -297,13 +273,8 @@ jobs:
                 echo "Kotlin sebelum di $FILE:"
                 grep -n "org\.jetbrains\.kotlin\.android\|kotlin_version\|kotlin-gradle-plugin" "$FILE" || true
 
-                # plugins block: id("org.jetbrains.kotlin.android") version "x.x.x"
                 sed -i -E "s#(id\(?[\"']org\.jetbrains\.kotlin\.android[\"']\)? version ?[\"'])[0-9.]+([\"'])#\1${MIN_KOTLIN}\2#" "$FILE"
-
-                # ext.kotlin_version = 'x.x.x' (legacy)
                 sed -i -E "s#(ext\.kotlin_version ?= ?[\"'])[0-9.]+([\"'])#\1${MIN_KOTLIN}\2#" "$FILE"
-
-                # classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:x.x.x' (legacy)
                 sed -i -E "s#(classpath ?[\"']org\.jetbrains\.kotlin:kotlin-gradle-plugin:)[0-9.]+([\"'])#\1${MIN_KOTLIN}\2#" "$FILE"
 
                 echo "Kotlin sesudah di $FILE:"
@@ -323,7 +294,7 @@ jobs:
         if: steps.detect.outputs.type == 'flutter'
         working-directory: ${{ env.FLUTTER_PROJECT }}
         run: |
-          flutter build apk --release
+          flutter build apk --${{ steps.payload.outputs.variant }}
 
       - name: Collect Flutter APK
         if: steps.detect.outputs.type == 'flutter'
@@ -334,7 +305,12 @@ jobs:
           mkdir -p output
 
           APK="$(find "$FLUTTER_PROJECT/build/app/outputs/flutter-apk" \
-            -type f -name "*.apk" -print -quit)"
+            -type f -name "app-${{ steps.payload.outputs.variant }}.apk" -print -quit)"
+
+          if [ -z "$APK" ]; then
+            APK="$(find "$FLUTTER_PROJECT/build/app/outputs/flutter-apk" \
+              -type f -name "*.apk" -print -quit)"
+          fi
 
           if [ -z "$APK" ]; then
             echo "::error::APK Flutter tidak ditemukan."
@@ -343,6 +319,7 @@ jobs:
 
           cp "$APK" output/app-release.apk
 
+      # ─── NATIVE ANDROID ─────────────────────────────────────────────────────
       - name: Generate app icons
         if: steps.detect.outputs.type == 'android'
         shell: bash
@@ -401,7 +378,7 @@ jobs:
           fi
 
           chmod +x ./gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          ./gradlew "assemble${{ steps.payload.outputs.variant_cap }}" --no-daemon --stacktrace
 
       - name: Collect native Android APK
         if: steps.detect.outputs.type == 'android'
@@ -412,8 +389,12 @@ jobs:
           mkdir -p output
 
           APK="$(find "$ANDROID_PROJECT" \
-            -type f -path "*/build/outputs/apk/*" -name "*.apk" \
-            -print -quit)"
+            -type f -path "*/build/outputs/apk/${{ steps.payload.outputs.variant }}/*" -name "*.apk" -print -quit)"
+
+          if [ -z "$APK" ]; then
+            APK="$(find "$ANDROID_PROJECT" \
+              -type f -path "*/build/outputs/apk/*" -name "*.apk" -print -quit)"
+          fi
 
           if [ -z "$APK" ]; then
             echo "::error::APK Android tidak ditemukan."
@@ -422,13 +403,13 @@ jobs:
 
           cp "$APK" output/app-release.apk
 
+      # ─── WEBVIEW DARI FILE HTML DI DALAM ZIP ───────────────────────────────
       - name: Locate web project
         if: steps.detect.outputs.type == 'webview'
         shell: bash
         run: |
           set -euo pipefail
 
-          # Cari entry point dengan prioritas: index.html > splash.html > login.html > dashboard.html > .html pertama
           INDEX=""
           for NAME in index.html splash.html login.html dashboard.html; do
             FOUND="$(find workspace -type f -iname "$NAME" -print -quit)"
@@ -450,13 +431,12 @@ jobs:
           WEB_ROOT="$(dirname "$INDEX")"
           echo "WEB_ROOT=$WEB_ROOT" >> "$GITHUB_ENV"
 
-          # Kalau entry point bukan index.html, buat salinan index.html supaya WebView bisa load
           if [ "$(basename "$INDEX")" != "index.html" ]; then
             cp "$INDEX" "$WEB_ROOT/index.html"
             echo "Membuat index.html dari $(basename "$INDEX") sebagai entry point."
           fi
 
-      - name: Create WebView Android project
+      - name: Create WebView Android project (dari ZIP)
         if: steps.detect.outputs.type == 'webview'
         shell: bash
         run: |
@@ -526,6 +506,7 @@ jobs:
 
           cat > webview/app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
               <application
                   android:theme="@style/AppTheme"
                   android:label="Universal Web App">
@@ -582,13 +563,13 @@ jobs:
           gradle wrapper --gradle-version 8.10.2
           chmod +x gradlew
 
-      - name: Build WebView APK
+      - name: Build WebView APK (dari ZIP)
         if: steps.detect.outputs.type == 'webview'
         working-directory: webview
         run: |
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          ./gradlew "assemble${{ steps.payload.outputs.variant_cap }}" --no-daemon --stacktrace
 
-      - name: Collect WebView APK
+      - name: Collect WebView APK (dari ZIP)
         if: steps.detect.outputs.type == 'webview'
         shell: bash
         run: |
@@ -596,7 +577,7 @@ jobs:
 
           mkdir -p output
 
-          APK="$(find webview/app/build/outputs/apk/release \
+          APK="$(find "webview/app/build/outputs/apk/${{ steps.payload.outputs.variant }}" \
             -type f -name "*.apk" -print -quit)"
 
           if [ -z "$APK" ]; then
@@ -612,12 +593,7 @@ jobs:
           echo "::error::ZIP tidak berisi project Android, Flutter, atau Web."
           exit 1
 
-      - name: Upload APK
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: apk-${{ steps.sanitize.outputs.name }}
-          path: output/app-release.apk
-          if-no-files-found: error
-          retention-days: 30
-          
+      # ─── WEB2APK: BUNGKUS WEBSITE LANGSUNG DARI URL (payload.mode == "url") ─
+      - name: Download icon Web2Apk (opsional)
+        if: steps.payload.outputs.mode == 'url' && steps.payload.outputs.icon_url != ''
+      
